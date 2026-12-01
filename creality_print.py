@@ -21,10 +21,12 @@ from __future__ import annotations
 import difflib
 import io
 import json
+import math
 import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -711,6 +713,69 @@ def _render_stl(stl_thumb: Path, modelo: Path, color: str) -> bytes | None:
         return salida.read_bytes() if salida.is_file() and salida.stat().st_size else None
 
 
+def _triangulos_stl(ruta: Path) -> list[tuple[float, ...]]:
+    """Los triángulos de un STL binario o ASCII, cada uno como x1,y1,z1,x2,…,z3."""
+    datos = ruta.read_bytes()
+    if len(datos) >= 84 and 84 + 50 * struct.unpack_from("<I", datos, 80)[0] == len(datos):
+        return [t[3:12] for t in struct.iter_unpack("<12fH", datos[84:])]
+    v = [tuple(map(float, m)) for m in re.findall(rb"vertex\s+(\S+)\s+(\S+)\s+(\S+)", datos)]
+    return [v[i] + v[i + 1] + v[i + 2] for i in range(0, len(v) - 2, 3)]
+
+
+def _render_python(modelo: Path, color: str, lado: int = 600) -> bytes | None:
+    """Render de un STL sin stl-thumb (macOS y Linux): vista isométrica, caras planas, Pillow.
+
+    ponytail: pintor ordenando triángulos, Python puro; ~2 s con 200k caras. Si molesta, numpy."""
+    from PIL import Image, ImageDraw
+
+    try:
+        tris = _triangulos_stl(modelo)
+    except (OSError, ValueError, struct.error):
+        return None
+    if not tris:
+        return None
+    color = (color or "#F2754E").lstrip("#")[-6:]
+    try:
+        base = int(color[0:2], 16), int(color[2:4], 16), int(color[4:6], 16)
+    except ValueError:
+        base = (0xF2, 0x75, 0x4E)
+    ca, sa = math.cos(math.radians(45)), math.sin(math.radians(45))
+    ce, se = math.cos(math.radians(30)), math.sin(math.radians(30))
+    luz = (-0.35, -0.55, 0.76)  # (u, profundidad, arriba): desde delante, arriba a la izquierda
+
+    caras = []
+    for t in tris:
+        pts = []
+        for i in (0, 3, 6):
+            x, y, z = t[i:i + 3]
+            u, w = x * ca - y * sa, x * sa + y * ca
+            pts.append((u, w * ce - z * se, w * se + z * ce))  # (u, profundidad, arriba)
+        (u0, d0, a0), (u1, d1, a1), (u2, d2, a2) = pts
+        nx = (d1 - d0) * (a2 - a0) - (a1 - a0) * (d2 - d0)
+        ny = (a1 - a0) * (u2 - u0) - (u1 - u0) * (a2 - a0)
+        nz = (u1 - u0) * (d2 - d0) - (d1 - d0) * (u2 - u0)
+        n = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+        # abs: no fiarse del sentido de las caras de cualquier STL
+        brillo = 0.35 + 0.65 * abs(nx * luz[0] + ny * luz[1] + nz * luz[2]) / n
+        caras.append((d0 + d1 + d2, pts, brillo))
+
+    us = [p[0] for _, pts, _ in caras for p in pts]
+    as_ = [p[2] for _, pts, _ in caras for p in pts]
+    ancho, alto = max(us) - min(us), max(as_) - min(as_)
+    escala = lado * 0.9 / (max(ancho, alto) or 1.0)
+    ox = (lado - ancho * escala) / 2 - min(us) * escala
+    oy = (lado + alto * escala) / 2 + min(as_) * escala
+
+    img = Image.new("RGBA", (lado, lado), (0, 0, 0, 0))
+    dibujo = ImageDraw.Draw(img)
+    for _, pts, brillo in sorted(caras, key=lambda c: -c[0]):  # lo más lejano primero
+        rgb = tuple(min(255, int(c * brillo)) for c in base) + (255,)
+        dibujo.polygon([(ox + u * escala, oy - a * escala) for u, _, a in pts], fill=rgb, outline=rgb)
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
+
+
 def miniatura_base(cp: CrealityPrint, modelo: Path, color: str, placa: int) -> bytes | None:
     """PNG grande del que salen todas las miniaturas: la de la placa si es un 3MF, si no un render."""
     if modelo.suffix.lower() == ".3mf":
@@ -723,6 +788,8 @@ def miniatura_base(cp: CrealityPrint, modelo: Path, color: str, placa: int) -> b
             return None
     if cp.stl_thumb and modelo.suffix.lower() in (".stl", ".3mf", ".obj"):
         return _render_stl(cp.stl_thumb, modelo, color)
+    if modelo.suffix.lower() == ".stl":
+        return _render_python(modelo, color)
     return None
 
 
@@ -910,9 +977,9 @@ def laminar(
             if base:
                 gcode.insertar_miniaturas(g, [(w, h, _png_escalado(base, w, h)) for w, h in _tamanos(maquina_plana)])
                 inf = gcode.analizar(g, modelo_esperado, cama)
-            elif cp.stl_thumb is None and modelo.suffix.lower() != ".3mf":
+            elif cp.stl_thumb is None and modelo.suffix.lower() not in (".3mf", ".stl"):
                 res.avisos.append(f"Plate {n_placa}: no thumbnail (stl-thumb isn't installed; "
-                                  "it only comes with Creality Print on Windows).")
+                                  "without it only STLs get one).")
             else:
                 res.avisos.append(f"Plate {n_placa}: couldn't render the thumbnail.")
         # El material del nombre es el que usa esta placa, no el primero del proyecto.

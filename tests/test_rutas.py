@@ -195,13 +195,32 @@ def test_perfiles_de_sistema_del_bundle_mac(casa, monkeypatch):
     assert cp.prefijo_cli == ["--cli"]
 
 
-def test_sin_stl_thumb_no_hay_render(casa, monkeypatch):
+def test_sin_stl_thumb_render_propio(casa, monkeypatch):
+    import io
+    import struct
+    from PIL import Image
+
     exe = app_mac(casa / "Applications", "7.3")
     cp = cpm.CrealityPrint(exe=exe, datos=casa)
     assert cp.stl_thumb is None
-    stl = casa / "a.stl"
-    stl.write_text("solid a\nendsolid a\n")
-    assert cpm.miniatura_base(cp, stl, "#FFFFFF", 1) is None
+    vacio = casa / "vacio.stl"
+    vacio.write_text("solid a\nendsolid a\n")
+    assert cpm.miniatura_base(cp, vacio, "#FFFFFF", 1) is None
+    # un tetraedro en STL binario y el mismo en ASCII: sale un PNG con el modelo en medio
+    v = [(0, 0, 0), (10, 0, 0), (0, 10, 0), (0, 0, 10)]
+    caras = [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)]
+    binario = casa / "tetra.stl"
+    binario.write_bytes(b"\0" * 80 + struct.pack("<I", 4) + b"".join(
+        struct.pack("<12fH", 0, 0, 0, *v[a], *v[b], *v[c], 0) for a, b, c in caras))
+    ascii_ = casa / "tetra_ascii.stl"
+    ascii_.write_text("solid t\n" + "".join(
+        "facet normal 0 0 0\nouter loop\n" + "".join(f"vertex {x} {y} {z}\n" for x, y, z in (v[a], v[b], v[c]))
+        + "endloop\nendfacet\n" for a, b, c in caras) + "endsolid t\n")
+    for stl in (binario, ascii_):
+        img = Image.open(io.BytesIO(cpm.miniatura_base(cp, stl, "#F2754E", 1)))
+        assert img.size == (600, 600)
+        assert img.getpixel((0, 0))[3] == 0  # fondo transparente
+        assert img.getpixel((300, 300))[3] == 255  # el modelo, centrado
 
 
 def test_stl_thumb_del_path(casa, monkeypatch):
