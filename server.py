@@ -523,6 +523,11 @@ async def start_print(
 
     Before starting it downloads the gcode from the printer and checks all of it; it won't start
     if the gcode is not ok, the printer is busy, or a slot's material doesn't match.
+
+    Result: `started` true means the printer took the job; never send it again. `phase` says
+    where it is: "printing", or "preparing" (heating, loading the CFS, probing: a K2 can take
+    minutes before it reports printing). `started` false means no sign it took the job; check
+    `printer_status` before trying again.
     """
     if confirm != name:
         return {"error": "Missing confirmation: pass exactly the file name in `confirm`, and only after "

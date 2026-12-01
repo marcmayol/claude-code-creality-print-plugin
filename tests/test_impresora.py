@@ -68,3 +68,49 @@ def test_archivos_real():
 @en_red
 def test_dir_gcodes_lo_dice_moonraker():
     assert K2.dir_gcodes.endswith("/printer_data/gcodes")
+
+
+def _k2_falsa(monkeypatch, respuesta, estados, objetivos_despues):
+    """Impresora sin red: _ws devuelve `respuesta`, print_stats va dando `estados`."""
+    k = imp.Impresora("192.0.2.1")
+    k._dir_gcodes = "/mnt/UDISK/printer_data/gcodes"
+    estados = iter(estados)
+    objetivos = iter([{"target": 0}, objetivos_despues])
+
+    def consultar(*objetos):
+        if objetos == ("print_stats",):
+            return {"print_stats": next(estados, {"state": "standby", "filename": None})}
+        t = next(objetivos)
+        return {"extruder": t, "heater_bed": t}
+
+    monkeypatch.setattr(k, "consultar", consultar)
+    monkeypatch.setattr(k, "_ws", lambda mensajes, esperar=3.0, hasta=None: respuesta)
+    monkeypatch.setattr(imp.time, "sleep", lambda s: None)
+    return k
+
+
+def test_imprimir_k2_preparando_cuenta_como_arrancada(monkeypatch):
+    # Lo que contestó una K2 Plus de verdad: print_stats sigue en standby durante el preprint.
+    respuesta = {"err": {"errcode": 0, "key": 0}, "deviceState": 1,
+                 "printFileName": "/mnt/UDISK/printer_data/gcodes/pieza.gcode"}
+    k = _k2_falsa(monkeypatch, respuesta, [], {"target": 170})
+    r = k.imprimir("pieza.gcode", None)
+    assert r["started"] is True and r["phase"] == "preparing"
+
+
+def test_imprimir_solo_calentando_cuenta_como_arrancada(monkeypatch):
+    k = _k2_falsa(monkeypatch, {}, [], {"target": 70})
+    assert k.imprimir("pieza.gcode", None)["phase"] == "preparing"
+
+
+def test_imprimir_printing(monkeypatch):
+    k = _k2_falsa(monkeypatch, {}, [{"state": "printing", "filename": "pieza.gcode"}], {"target": 0})
+    r = k.imprimir("pieza.gcode", None)
+    assert r["started"] is True and r["phase"] == "printing"
+
+
+def test_imprimir_sin_senales_no_arranca(monkeypatch):
+    respuesta = {"err": {"errcode": 1}, "printFileName": ""}
+    k = _k2_falsa(monkeypatch, respuesta, [], {"target": 0})
+    r = k.imprimir("pieza.gcode", None)
+    assert r["started"] is False and r["phase"] is None

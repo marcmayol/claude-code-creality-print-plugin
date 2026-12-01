@@ -376,17 +376,33 @@ class Impresora:
         else:
             mensajes.append({"method": "set", "params": {"opGcodeFile": f"printprt:{ruta}",
                                                          "enableSelfTest": int(calibracion)}})
+        antes = self._objetivos()
         respuesta = self._ws(mensajes, esperar=4)
         # Comprobar que ha arrancado de verdad: la impresora tarda unos segundos.
-        arrancada = False
+        fase = None
         for _ in range(15):
             ps = self.consultar("print_stats")["print_stats"]
             if ps.get("filename") == nombre and ps.get("state") in ("printing", "paused"):
-                arrancada = True
+                fase = "printing"
                 break
             time.sleep(2)
-        return {"file": nombre, "mapping_sent": mapeo or None, "started": arrancada,
+        if fase is None:
+            # La K2 pasa minutos calentando, cargando el CFS y palpando con print_stats en
+            # "standby". Si la impresora aceptó el archivo o subió los objetivos de los
+            # calentadores, está preparando la impresión: no hay que volver a mandarla.
+            err = respuesta.get("err")
+            aceptada = (isinstance(err, dict) and err.get("errcode") == 0
+                        and str(respuesta.get("printFileName") or "").endswith(nombre))
+            calentando = any(v > antes.get(k, 0) for k, v in self._objetivos().items())
+            if aceptada or calentando:
+                fase = "preparing"
+        return {"file": nombre, "mapping_sent": mapeo or None, "started": fase is not None, "phase": fase,
                 "printer_reply": {k: respuesta[k] for k in ("err", "deviceState", "printFileName") if k in respuesta}}
+
+    def _objetivos(self) -> dict[str, float]:
+        """Temperaturas objetivo de boquilla y cama."""
+        s = self.consultar("extruder", "heater_bed")
+        return {k: float(s.get(k, {}).get("target") or 0) for k in ("extruder", "heater_bed")}
 
     def control(self, accion: str) -> dict:
         """pausar / reanudar / cancelar, con los mismos mensajes que Creality Print."""
